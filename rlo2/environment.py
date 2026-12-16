@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from enum import Enum
 import numpy as np
 from .model import Model, VariableType
-from .propagation import activity_bounds, propagate
+from .propagation import propagate
+from .completion import complete
 
 
 class Status(str, Enum):
@@ -60,11 +61,14 @@ class State:
     propagation_passes: int
     converged: bool
     node_seed: int = 0
+    deductions: np.ndarray | None = None
+    trials: np.ndarray | None = None
 
     def copy(self):
         return State(*(x.copy() for x in (self.commitments, self.candidate, self.lower,
                                          self.upper, self.row_min, self.row_max)),
-                     self.status, self.steps, self.propagation_passes, self.converged, self.node_seed)
+                     self.status, self.steps, self.propagation_passes, self.converged, self.node_seed,
+                     self.deductions.copy(), self.trials.copy())
 
 
 @dataclass
@@ -86,17 +90,18 @@ class Candidates:
 
 
 class Environment:
-    def __init__(self, model: Model, *, propagation=True, reject_dead_ends=True, max_passes=32):
+    def __init__(self, model: Model, *, propagation=True, reject_dead_ends=True, max_passes=None, allow_lp=True):
         self.model = model
         self.propagation = propagation
         self.reject_dead_ends = reject_dead_ends
-        self.max_passes = max_passes
+        self.max_passes = max(32, model.n) if max_passes is None else max_passes
+        self.allow_lp = allow_lp
 
     def reset(self, seed=0):
         empty = np.full(self.model.n, np.nan)
         return self.from_assignment(empty, node_seed=seed)
 
-    def from_assignment(self, commitments, candidate=None, *, steps=0, node_seed=0):
+    def from_assignment(self, commitments, candidate=None, *, steps=0, node_seed=0, deductions=None):
         commitments = np.array(commitments, dtype=float, copy=True)
         candidate = commitments.copy() if candidate is None else np.array(candidate, dtype=float, copy=True)
         if commitments.shape != (self.model.n,) or candidate.shape != commitments.shape:
@@ -111,6 +116,12 @@ class Environment:
                            & (np.nan_to_num(commitments) != np.rint(np.nan_to_num(commitments))))
         if invalid_integer.any():
             raise ValueError("Non-integral commitment")
+        trials = candidate.copy()
+        trials[fixed] = np.nan
+        deductions = np.full(self.model.n, np.nan) if deductions is None else deductions.copy()
+        known = np.isfinite(deductions)
+        lo[known] = np.maximum(lo[known], deductions[known])
+        hi[known] = np.minimum(hi[known], deductions[known])
         p = propagate(self.model, lo, hi, max_passes=self.max_passes if self.propagation else 0)
         implied = (p.lower == p.upper) & np.isfinite(p.lower)
         candidate[fixed] = commitments[fixed]
@@ -118,7 +129,7 @@ class Environment:
         candidate[unknown_implied] = p.lower[unknown_implied]
         status = Status.DEAD_END if p.infeasible else Status.RUNNING
         return State(commitments, candidate, p.lower, p.upper, p.row_min, p.row_max,
-                     status, steps, p.passes, p.converged, node_seed)
+                     status, steps, p.passes, p.converged, node_seed, deductions, trials)
 
     def snapshot(self, state):
         return state.copy()
@@ -143,24 +154,19 @@ class Environment:
         cols = np.flatnonzero((m.kinds == VariableType.BINARY) & (state.lower < state.upper))
         vars_ = np.repeat(cols, 2)
         vals = np.tile([0., 1.], len(cols))
-        mask = np.ones(len(vars_), dtype=bool)
-        csc = m.A.tocsc()
-        scale = m.row_scale
-        for i, (j, v) in enumerate(zip(vars_, vals)):
-            if not state.lower[j] <= v <= state.upper[j] or state.status == Status.DEAD_END:
-                mask[i] = False
-                continue
-            s, e = csc.indptr[j:j + 2]
-            rows, a = csc.indices[s:e], csc.data[s:e]
-            # On unbounded rows skip this cheap certificate rather than subtract infinity.
-            old_lo = a * np.where(a > 0, state.lower[j], state.upper[j])
-            old_hi = a * np.where(a > 0, state.upper[j], state.lower[j])
-            mn = state.row_min[rows] - old_lo + a * v
-            mx = state.row_max[rows] - old_hi + a * v
-            eps = 1e-8 * (scale[rows] + np.where(np.isfinite(mn), abs(mn), 0)
-                          + np.where(np.isfinite(mx), abs(mx), 0))
-            mask[i] = not (np.any(mn > m.row_upper[rows] + eps)
-                           or np.any(mx < m.row_lower[rows] - eps))
+        # Evaluate all binary alternatives directly on sparse edges.
+        edges = m.kinds[m.A.indices] == VariableType.BINARY
+        r, j, a = m.edge_rows[edges], m.A.indices[edges], m.A.data[edges]
+        mask = np.ones((m.n, 2), dtype=bool)
+        scale = m.row_scale[r]
+        for v in (0, 1):
+            mn = state.row_min[r] + a * (v - np.where(a > 0, state.lower[j], state.upper[j]))
+            mx = state.row_max[r] + a * (v - np.where(a > 0, state.upper[j], state.lower[j]))
+            bad = (mn > m.row_upper[r] + 1e-8 * scale) | (mx < m.row_lower[r] - 1e-8 * scale)
+            mask[j[bad], v] = False
+        mask = mask[cols].ravel()
+        if state.status == Status.DEAD_END:
+            mask[:] = False
         old = np.nan_to_num(state.candidate[vars_], nan=0.0)
         return Candidates(vars_, vals, mask, m.c[vars_] * (vals - old))
 
@@ -169,15 +175,20 @@ class Environment:
         if action.kind == "finish":
             out = state.copy()
             out.steps += 1
+            reason = "provided"
+            if state.status != Status.DEAD_END:
+                out.candidate, reason = complete(m, state, self.allow_lp)
             if state.status == Status.DEAD_END:
                 out.status = Status.DEAD_END
+            elif reason == "lp_infeasible":
+                out.status = Status.INVALID_SOLUTION
             elif not np.isfinite(out.candidate).all():
                 out.status = Status.NEEDS_COMPLETION
             elif m.check(out.candidate):
                 out.status = Status.COMPLETE
             else:
                 out.status = Status.INVALID_SOLUTION
-            return StepResult(out, True, out.status.value, 0.0, 0)
+            return StepResult(out, True, reason, 0.0, 0)
 
         if action.kind == "stop_binary":
             j = np.flatnonzero((m.kinds == VariableType.BINARY) & (state.lower < state.upper))
@@ -186,11 +197,12 @@ class Environment:
         values = np.asarray(action.values, dtype=float)
         if len(set(indices)) != len(indices) or np.any(indices < 0) or np.any(indices >= m.n):
             return StepResult(state.copy(), False, "invalid_indices", None, 0)
-        commitments, point = state.commitments.copy(), state.candidate.copy()
+        commitments, point = state.commitments.copy(), state.trials.copy()
+        deductions = state.deductions.copy()
         if action.kind == "release":
             commitments[indices] = np.nan
             # Drop values derived from former commitments; do not retain accidental fixings.
-            point = commitments.copy()
+            deductions[:] = np.nan
         elif action.kind in {"fix", "set"}:
             if len(values) != len(indices) or not np.isfinite(values).all():
                 return StepResult(state.copy(), False, "invalid_values", None, 0)
@@ -215,8 +227,18 @@ class Environment:
             point[indices] = values
         else:
             return StepResult(state.copy(), False, "unknown_action", None, 0)
-        out = self.from_assignment(commitments, point, steps=state.steps + 1, node_seed=state.node_seed)
+        out = self.from_assignment(commitments, point, steps=state.steps + 1, node_seed=state.node_seed,
+                                   deductions=deductions)
         if out.status == Status.DEAD_END and self.reject_dead_ends:
+            # A failed single binary probe proves its opposite only in this branch.
+            if (action.kind == "fix" and len(indices) == 1
+                    and m.kinds[indices[0]] == VariableType.BINARY
+                    and state.lower[indices[0]] < state.upper[indices[0]]):
+                deductions[indices] = 1 - values
+                revised = self.from_assignment(state.commitments, state.trials, steps=state.steps,
+                                               node_seed=state.node_seed, deductions=deductions)
+                return StepResult(revised, False, "failed_probe", None,
+                                  out.propagation_passes + revised.propagation_passes)
             return StepResult(state.copy(), False, out.status.value, None, out.propagation_passes)
         delta = self.objective_contribution(out) - self.objective_contribution(state)
         return StepResult(out, True, out.status.value, delta, out.propagation_passes)

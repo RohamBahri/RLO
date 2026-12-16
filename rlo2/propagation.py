@@ -21,21 +21,25 @@ class Propagation:
 
 def activity_bounds(model, lower, upper):
     """Compute interval activities without multiplying implicit zeros by infinity."""
-    mins = np.zeros(model.m)
-    maxs = np.zeros(model.m)
-    for r in range(model.m):
-        start, end = model.A.indptr[r:r + 2]
-        j, a = model.A.indices[start:end], model.A.data[start:end]
-        mins[r] = np.sum(a * np.where(a > 0, lower[j], upper[j]))
-        maxs[r] = np.sum(a * np.where(a > 0, upper[j], lower[j]))
-    return mins, maxs
+    a, j = model.A.data, model.A.indices
+    mn = a * np.where(a > 0, lower[j], upper[j])
+    mx = a * np.where(a > 0, upper[j], lower[j])
+    return _sum(model, mn), _sum(model, mx)
 
 
-def _excluding(terms, k, total):
-    # Infinite activities cannot safely be subtracted from themselves.
-    if np.isfinite(total):
-        return total - terms[k]
-    return np.sum(np.delete(terms, k))
+def _sum(model, terms):
+    return np.bincount(model.edge_rows, weights=terms, minlength=model.m)
+
+
+def _others(model, terms):
+    """NaN means an unbounded residual, ignored by fmin/fmax below."""
+    r = model.edge_rows
+    missing = ~np.isfinite(terms)
+    clean = np.where(missing, 0., terms)
+    result = _sum(model, clean)[r] - clean
+    if missing.any():
+        result[_sum(model, missing)[r] > missing.astype(int)] = np.nan
+    return result
 
 
 def propagate(model, lower=None, upper=None, *, max_passes=32, tol=1e-9):
@@ -53,42 +57,23 @@ def propagate(model, lower=None, upper=None, *, max_passes=32, tol=1e-9):
         if np.any(lo > hi):
             break
         passes += 1
-        changed = False
-        for r in range(model.m):
-            s, e = model.A.indptr[r:r + 2]
-            idx, a = model.A.indices[s:e], model.A.data[s:e]
-            mn = a * np.where(a > 0, lo[idx], hi[idx])
-            mx = a * np.where(a > 0, hi[idx], lo[idx])
-            finite = np.concatenate((mn[np.isfinite(mn)], mx[np.isfinite(mx)]))
-            eps = tol * (scale[r] + np.sum(np.abs(finite))) + 1e-12
-            total_min, total_max = np.sum(mn), np.sum(mx)
-            for k, j in enumerate(idx):
-                v = a[k]
-                other_min = _excluding(mn, k, total_min)
-                other_max = _excluding(mx, k, total_max)
-                new_lo, new_hi = lo[j], hi[j]
-                if np.isfinite(model.row_upper[r]) and np.isfinite(other_min):
-                    bound = (model.row_upper[r] - other_min + eps) / v
-                    if v > 0:
-                        new_hi = min(new_hi, bound)
-                    else:
-                        new_lo = max(new_lo, bound)
-                if np.isfinite(model.row_lower[r]) and np.isfinite(other_max):
-                    bound = (model.row_lower[r] - other_max - eps) / v
-                    if v > 0:
-                        new_lo = max(new_lo, bound)
-                    else:
-                        new_hi = min(new_hi, bound)
-                if integer[j]:
-                    new_lo, new_hi = np.ceil(new_lo), np.floor(new_hi)
-                if new_lo > lo[j] or new_hi < hi[j]:
-                    changed = True
-                    lo[j], hi[j] = new_lo, new_hi
-            if np.any(lo > hi):
-                break
-        if not changed:
+        r, j, a = model.edge_rows, model.A.indices, model.A.data
+        mn = a * np.where(a > 0, lo[j], hi[j])
+        mx = a * np.where(a > 0, hi[j], lo[j])
+        magnitude = np.where(np.isfinite(mn), abs(mn), 0) + np.where(np.isfinite(mx), abs(mx), 0)
+        eps = tol * (scale + _sum(model, magnitude)) + 1e-12
+        # Each edge yields a necessary bound. Combine all rows simultaneously.
+        left = (model.row_lower[r] - _others(model, mx) - eps[r]) / a
+        right = (model.row_upper[r] - _others(model, mn) + eps[r]) / a
+        new_lo, new_hi = lo.copy(), hi.copy()
+        np.fmax.at(new_lo, j, np.where(a > 0, left, right))
+        np.fmin.at(new_hi, j, np.where(a > 0, right, left))
+        new_lo[integer] = np.ceil(new_lo[integer])
+        new_hi[integer] = np.floor(new_hi[integer])
+        if np.array_equal(new_lo, lo) and np.array_equal(new_hi, hi):
             converged = True
             break
+        lo, hi = new_lo, new_hi
     crossed = np.any(lo > hi)
     # Crossed domains have no activity interval; use the original bounds for diagnostics.
     mn, mx = activity_bounds(model, model.lower if crossed else lo, model.upper if crossed else hi)

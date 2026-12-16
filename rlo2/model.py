@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import IntEnum
-from pathlib import Path
+from functools import cached_property
 import numpy as np
 from scipy.sparse import csr_matrix
 
@@ -64,14 +64,18 @@ class Model:
     def m(self):
         return self.A.shape[0]
 
-    @property
+    @cached_property
+    def edge_rows(self):
+        return np.repeat(np.arange(self.m), np.diff(self.A.indptr))
+
+    @cached_property
     def row_scale(self):
         a = np.asarray(abs(self.A).max(axis=1).toarray()).ravel() if self.n else np.zeros(self.m)
         for bound in (self.row_lower, self.row_upper):
             a = np.maximum(a, np.where(np.isfinite(bound), np.abs(bound), 0))
         return np.maximum(a, 1e-12)
 
-    @property
+    @cached_property
     def objective_scale(self):
         return max(float(np.max(np.abs(self.c), initial=0)), 1e-12)
 

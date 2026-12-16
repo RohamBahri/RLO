@@ -17,9 +17,14 @@ a trained agent. The existing `rlo/` package and experiments are unchanged.
   native checker and complete mathematical vector check are required.
 - Commitments and trial point values are separate. FIX restricts a domain; SET
   changes a trial point and supports atomic multi-variable edits; RELEASE removes
-  a commitment. FINISH verifies a complete trial point, and does not implicitly
-  solve the remainder. STOP_BINARY explicitly commits free binaries to zero;
-  remaining continuous variables may still require completion. Rejected actions
+  a commitment. FINISH checks the point and can fill missing zero-cost
+  continuous auxiliaries once all discrete values are present. It checks the
+  lower bounds first and optionally solves a feasibility LP (allow_lp=False
+  disables it). All supplied values stay fixed. STOP_BINARY explicitly commits free binaries to zero;
+  remaining continuous variables may still require completion. After a rejected single binary probe,
+  use the returned state even when accepted is false. The opposite value is
+  implied in this branch. RELEASE clears conditional deductions and recomputes
+  implied values while preserving unrelated explicit trial edits. Rejections
   are visible; no invisible re-selection, and no claim every episode completes.
 - No reward, solver demonstration, or training reference in the environment.
   Outcome, assigned objective contribution, candidate and constraints are
@@ -106,8 +111,9 @@ sbatch --account=YOUR_ACCOUNT scripts/rlo2_gpu.sbatch
 
 Both scripts record the commit and package versions in Slurm output. GPU
 preflight fails rather than silently falling back to CPU. CPU smoke policies
-are diagnostic attempts, not RLO solvers; incomplete CVRP auxiliary values
-are reported as incomplete, not silently repaired.
+are diagnostic attempts, not RLO solvers; the myopic diagnostic ranks fix-to-one choices.
+Missing discrete decisions stay incomplete. A certified dead end applies only
+to the current commitments. No reward or automatic backtracking is imposed.
 
 Prepare validation data in scratch (32 instances per cell by default):
 
