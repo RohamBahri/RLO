@@ -1,5 +1,7 @@
 # RLO
 
+**RLO 2.0 foundation:** [design, verification and Alliance setup](docs/rlo2.md). The new `rlo2` package is independent of the existing CVRP training code below.
+
 Experience-only reinforcement learning for combinatorial optimization, beginning with the capacitated vehicle routing problem (CVRP). The goal is **one policy trained across instances and settings that also works on unseen problems**, without external solver or heuristic demonstrations.
 
 - [PRINCIPLES.md](PRINCIPLES.md) — research constraints, including what experience-derived KL improvement permits.
