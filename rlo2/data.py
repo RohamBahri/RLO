@@ -50,12 +50,15 @@ def train_stream(seed=0, families=FAMILIES):
         yield generate(family, n, stable_seed("train", seed, family, n, i))
 
 
-def cells():
+def cells(extended=False):
     for family in FAMILIES:
         for axis in ("train", "interpolation", "extrapolation"):
             for n in SIZES[family][axis]:
                 yield family, "seen_size" if axis == "train" else axis, n, "ordinary"
         n = SIZES[family]["train"][-1]
+        if extended:
+            for factor in (2, 3):
+                yield family, "extrapolation", factor * n, "ordinary"
         for regime in ("added_constraint", "parameter_shift"):
             yield family, "structural" if regime == "added_constraint" else "parameter_shift", n, regime
         if family != "knapsack":
@@ -79,13 +82,13 @@ def load_instance(directory):
                     d["seed"], d["formulation"])
 
 
-def build_set(root, split, count=32, seed=0):
+def build_set(root, split, count=128, seed=0, *, extended=False):
     if split not in {"validation", "test"} or count < 1:
         raise ValueError("Use validation or test and a positive count")
     root = Path(root) / split
     root.mkdir(parents=True, exist_ok=False)
     manifest = []
-    for family, axis, n, regime in cells():
+    for family, axis, n, regime in cells(extended):
         for i in range(count):
             # Alternative formulations use the SAME native data as an ordinary seen-size cell.
             key_axis = "seen_size" if regime == "alternative" else axis

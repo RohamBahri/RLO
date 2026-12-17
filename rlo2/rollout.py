@@ -14,9 +14,6 @@ def diagnostic(instance, method="random", seed=0):
         c = env.candidates(state)
         if not len(c.variables):
             break
-        if (~c.not_proven_infeasible.reshape(-1, 2).any(axis=1)).any():
-            state.status = Status.DEAD_END
-            break
         order = np.flatnonzero(c.not_proven_infeasible)
         if method == "random":
             i = rng.choice(order)
@@ -33,4 +30,4 @@ def diagnostic(instance, method="random", seed=0):
         state = out.state
     finish = env.step(state, Action.finish())
     return finish.state, {"attempts": attempts, "accepted": accepted, "propagation_passes": passes,
-                          "completion": finish.reason, "status": finish.state.status.value}
+                          "failed_probes": state.failed_probes, "completion": finish.reason, "status": finish.state.status.value}

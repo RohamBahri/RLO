@@ -64,11 +64,19 @@ class State:
     deductions: np.ndarray | None = None
     trials: np.ndarray | None = None
 
+    failed_probes: int = 0
+
+    def replay_inputs(self):
+        """Rebuild a pre-finish state with env.from_assignment(**state.replay_inputs())."""
+        return dict(commitments=self.commitments.copy(), candidate=self.trials.copy(),
+                    deductions=self.deductions.copy(), steps=self.steps,
+                    failed_probes=self.failed_probes, node_seed=self.node_seed)
+
     def copy(self):
         return State(*(x.copy() for x in (self.commitments, self.candidate, self.lower,
                                          self.upper, self.row_min, self.row_max)),
                      self.status, self.steps, self.propagation_passes, self.converged, self.node_seed,
-                     self.deductions.copy(), self.trials.copy())
+                     self.deductions.copy(), self.trials.copy(), self.failed_probes)
 
 
 @dataclass
@@ -101,7 +109,8 @@ class Environment:
         empty = np.full(self.model.n, np.nan)
         return self.from_assignment(empty, node_seed=seed)
 
-    def from_assignment(self, commitments, candidate=None, *, steps=0, node_seed=0, deductions=None):
+    def from_assignment(self, commitments, candidate=None, *, steps=0, node_seed=0, deductions=None,
+                        failed_probes=0):
         commitments = np.array(commitments, dtype=float, copy=True)
         candidate = commitments.copy() if candidate is None else np.array(candidate, dtype=float, copy=True)
         if commitments.shape != (self.model.n,) or candidate.shape != commitments.shape:
@@ -128,8 +137,12 @@ class Environment:
         unknown_implied = implied & np.isnan(candidate)
         candidate[unknown_implied] = p.lower[unknown_implied]
         status = Status.DEAD_END if p.infeasible else Status.RUNNING
-        return State(commitments, candidate, p.lower, p.upper, p.row_min, p.row_max,
-                     status, steps, p.passes, p.converged, node_seed, deductions, trials)
+        state = State(commitments, candidate, p.lower, p.upper, p.row_min, p.row_max,
+                     status, steps, p.passes, p.converged, node_seed, deductions, trials, failed_probes)
+        # Even without full propagation, two impossible values certify a dead end.
+        if not p.infeasible and self._binary_blocked(state).any():
+            state.status = Status.DEAD_END
+        return state
 
     def snapshot(self, state):
         return state.copy()
@@ -144,16 +157,12 @@ class Environment:
         fixed = np.isfinite(state.candidate)
         return float(self.model.c[fixed] @ state.candidate[fixed] + self.model.offset)
 
-    def candidates(self, state):
-        """All binary fix-to-0/1 choices and cheap, sound necessary row checks.
+    def _binary_blocked(self, state):
+        free = (self.model.kinds == VariableType.BINARY) & (state.lower < state.upper)
+        return free & ~self._binary_mask(state).any(axis=1)
 
-        A true flag means *not proven infeasible*, never guaranteed extendable.
-        Candidate generation is deliberately separate from transition semantics.
-        """
+    def _binary_mask(self, state):
         m = self.model
-        cols = np.flatnonzero((m.kinds == VariableType.BINARY) & (state.lower < state.upper))
-        vars_ = np.repeat(cols, 2)
-        vals = np.tile([0., 1.], len(cols))
         # Evaluate all binary alternatives directly on sparse edges.
         edges = m.kinds[m.A.indices] == VariableType.BINARY
         r, j, a = m.edge_rows[edges], m.A.indices[edges], m.A.data[edges]
@@ -164,7 +173,19 @@ class Environment:
             mx = state.row_max[r] + a * (v - np.where(a > 0, state.upper[j], state.lower[j]))
             bad = (mn > m.row_upper[r] + 1e-8 * scale) | (mx < m.row_lower[r] - 1e-8 * scale)
             mask[j[bad], v] = False
-        mask = mask[cols].ravel()
+        return mask
+
+    def candidates(self, state):
+        """All binary fix-to-0/1 choices and cheap, sound necessary row checks.
+
+        A true flag means *not proven infeasible*, never guaranteed extendable.
+        Candidate generation is deliberately separate from transition semantics.
+        """
+        m = self.model
+        cols = np.flatnonzero((m.kinds == VariableType.BINARY) & (state.lower < state.upper))
+        vars_ = np.repeat(cols, 2)
+        vals = np.tile([0., 1.], len(cols))
+        mask = self._binary_mask(state)[cols].ravel()
         if state.status == Status.DEAD_END:
             mask[:] = False
         old = np.nan_to_num(state.candidate[vars_], nan=0.0)
@@ -228,7 +249,7 @@ class Environment:
         else:
             return StepResult(state.copy(), False, "unknown_action", None, 0)
         out = self.from_assignment(commitments, point, steps=state.steps + 1, node_seed=state.node_seed,
-                                   deductions=deductions)
+                                   deductions=deductions, failed_probes=state.failed_probes)
         if out.status == Status.DEAD_END and self.reject_dead_ends:
             # A failed single binary probe proves its opposite only in this branch.
             if (action.kind == "fix" and len(indices) == 1
@@ -236,7 +257,8 @@ class Environment:
                     and state.lower[indices[0]] < state.upper[indices[0]]):
                 deductions[indices] = 1 - values
                 revised = self.from_assignment(state.commitments, state.trials, steps=state.steps,
-                                               node_seed=state.node_seed, deductions=deductions)
+                                               node_seed=state.node_seed, deductions=deductions,
+                                               failed_probes=state.failed_probes + 1)
                 return StepResult(revised, False, "failed_probe", None,
                                   out.propagation_passes + revised.propagation_passes)
             return StepResult(state.copy(), False, out.status.value, None, out.propagation_passes)

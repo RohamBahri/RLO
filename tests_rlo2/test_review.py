@@ -62,3 +62,34 @@ class ReviewTests(unittest.TestCase):
         out = env.step(env.reset(), Action.fix(0, 1))
         self.assertFalse(out.accepted)
         self.assertEqual(out.state.status, Status.DEAD_END)
+
+    def test_cheap_certificate_without_propagation(self):
+        b = Builder()
+        x, y = b.var(), b.var()
+        b.row({x: 1, y: 1}, upper=1)
+        b.row({x: 1, y: -1}, lower=0)
+        env = Environment(b.build(), propagation=False, reject_dead_ends=False)
+        s = env.step(env.reset(), Action.fix(y, 1)).state
+        self.assertEqual(s.status, Status.DEAD_END)
+        self.assertFalse(env.candidates(s).not_proven_infeasible.any())
+        self.assertEqual(env.step(s, Action.release(y)).state.status, Status.RUNNING)
+
+    def test_replay_failed_probe(self):
+        b = Builder()
+        x, y, z = b.var(), b.var(), b.var()
+        b.row({x: 1, y: 1}, upper=1)
+        b.row({x: 1, y: -1}, upper=0)
+        env = Environment(b.build())
+        s = env.step(env.reset(42), Action.fix(x, 1)).state
+        self.assertEqual((s.steps, s.failed_probes), (0, 1))
+        s = env.step(s, Action.set(z, 1)).state
+        rebuilt = env.from_assignment(**s.replay_inputs())
+        for key in vars(s):
+            np.testing.assert_equal(getattr(s, key), getattr(rebuilt, key))
+
+    def test_large_cells_are_optional(self):
+        from rlo2.data import cells, SIZES
+        extra = set(cells(True)) - set(cells())
+        self.assertEqual(len(extra), 6)
+        for family, axis, n, regime in extra:
+            self.assertIn(n, [k * max(SIZES[family]["train"]) for k in (2, 3)])

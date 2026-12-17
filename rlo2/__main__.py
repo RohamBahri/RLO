@@ -17,7 +17,8 @@ def main():
     build = sub.add_parser("build-set")
     build.add_argument("--root", required=True, type=Path)
     build.add_argument("--split", required=True, choices=["validation", "test"])
-    build.add_argument("--count", type=int, default=32)
+    build.add_argument("--count", type=int, default=128)
+    build.add_argument("--extended", action="store_true", help="Add 2x and 3x sizes")
     build.add_argument("--seed", type=int, default=0)
     refs = sub.add_parser("references")
     refs.add_argument("--split-dir", required=True, type=Path)
@@ -34,7 +35,7 @@ def main():
     smoke.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     if args.command == "build-set":
-        print(json.dumps({"count": build_set(args.root, args.split, args.count, args.seed)}))
+        print(json.dumps({"count": build_set(args.root, args.split, args.count, args.seed, extended=args.extended)}))
     elif args.command == "references":
         manifest = json.loads((args.split_dir / "manifest.json").read_text())
         if args.index < 0 or args.limit < 1:

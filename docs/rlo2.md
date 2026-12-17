@@ -115,7 +115,7 @@ are diagnostic attempts, not RLO solvers; the myopic diagnostic ranks fix-to-one
 Missing discrete decisions stay incomplete. A certified dead end applies only
 to the current commitments. No reward or automatic backtracking is imposed.
 
-Prepare validation data in scratch (32 instances per cell by default):
+Prepare validation data in scratch (128 instances per cell by default, 32 for the quick example below):
 
 ```bash
 export RLO2_DATA="$SCRATCH/RLO2_data"
@@ -148,6 +148,17 @@ python -m rlo2 bench --device cuda --batch 8 --family mixed
 Run CUDA only on an allocated GPU node. CPU smoke and reference generation
 do not require PyTorch. GPU memory/time measurements on actual Alliance
 hardware are required before any learning campaign.
+
+Add `--extended` to build-set for 2× and 3× extrapolation cells. Keep the
+smaller grid for development. Existing manifests are unchanged.
+
+For replay before FINISH, store `state.replay_inputs()` alongside the instance ID
+and use `env.from_assignment(**inputs)` with the same environment settings.
+Commitments alone omit probe deductions and trial edits. Use snapshot/restore
+for terminal states. Failed binary probes increment `failed_probes` separately
+from accepted steps. The environment assigns no reward penalty.
+The environment checks both binary values when constructing a state, even
+with propagation disabled. A dead end applies only to current commitments.
 
 ## Next step
 
